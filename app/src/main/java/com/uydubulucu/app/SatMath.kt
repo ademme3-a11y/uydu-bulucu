@@ -1,6 +1,7 @@
 package com.uydubulucu.app
 
 import kotlin.math.PI
+import kotlin.math.acos
 import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -42,6 +43,16 @@ object SatMath {
         if (d > 180.0) d -= 360.0
         if (d < -180.0) d += 360.0
         return d
+    }
+
+    /** Gökyüzündeki iki yön arasındaki açı (derece). Azimut ve elevasyon derece cinsinden. */
+    fun angularSeparation(az1: Double, el1: Double, az2: Double, el2: Double): Double {
+        val a1 = rad(az1)
+        val e1 = rad(el1)
+        val a2 = rad(az2)
+        val e2 = rad(el2)
+        val dot = cos(e1) * cos(e2) * cos(a1 - a2) + sin(e1) * sin(e2)
+        return deg(acos(dot.coerceIn(-1.0, 1.0)))
     }
 
     /**

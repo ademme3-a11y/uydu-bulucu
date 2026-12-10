@@ -35,4 +35,12 @@ class SatMathTest {
         assertEquals(-20.0, SatMath.signedDelta(350.0, 10.0), 1e-9)
         assertEquals(20.0, SatMath.signedDelta(10.0, 350.0), 1e-9)
     }
+
+    @Test
+    fun angularSeparation() {
+        assertEquals(90.0, SatMath.angularSeparation(0.0, 0.0, 90.0, 0.0), 1e-6)
+        assertEquals(0.0, SatMath.angularSeparation(10.0, 45.0, 10.0, 45.0), 1e-6)
+        assertEquals(90.0, SatMath.angularSeparation(0.0, 0.0, 0.0, 90.0), 1e-6)
+        assertEquals(10.0, SatMath.angularSeparation(355.0, 0.0, 5.0, 0.0), 1e-6)
+    }
 }

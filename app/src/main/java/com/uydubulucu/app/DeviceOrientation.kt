@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
 
@@ -40,6 +41,7 @@ class DeviceOrientation(
     private var smoothCos = 0.0
     private var smoothElev = 0.0
     private var hasSample = false
+    private var lastEmit: Pointing? = null
 
     val isAvailable: Boolean get() = rotationSensor != null
 
@@ -52,6 +54,7 @@ class DeviceOrientation(
     fun stop() {
         sensorManager.unregisterListener(this)
         hasSample = false
+        lastEmit = null
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -80,7 +83,16 @@ class DeviceOrientation(
         }
 
         val az = SatMath.normalize360(Math.toDegrees(atan2(smoothSin, smoothCos)))
-        onUpdate(Pointing(az, smoothElev))
+        // Ekranı gereksiz yere yenilememek için çok küçük değişimleri atla
+        val last = lastEmit
+        if (last == null ||
+            abs(SatMath.signedDelta(az, last.magneticAzimuth)) > 0.3 ||
+            abs(smoothElev - last.elevation) > 0.3
+        ) {
+            val p = Pointing(az, smoothElev)
+            lastEmit = p
+            onUpdate(p)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {

@@ -3,22 +3,30 @@ package com.uydubulucu.app
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -38,59 +46,74 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.min
-import kotlin.math.sin
+import kotlin.random.Random
 
-private val Good = Color(0xFF4CAF50)
-private val Target = Color(0xFFFFB020)
-private val Warn = Color(0xFFFF7043)
+/** Telefon uyduya bu açıdan yakınsa "kilitlendi" sayılır. */
+private const val LOCK_ON = 3.0
+
+/** Kilit, bu açıdan fazla uzaklaşınca düşer (titremesin diye daha geniş). */
+private const val LOCK_OFF = 5.0
 
 private fun fmt(v: Double, digits: Int = 1): String =
     String.format(Locale.US, "%.${digits}f", v)
 
 private fun parseNum(s: String): Double? = s.trim().replace(',', '.').toDoubleOrNull()
 
+/** Konumdan görülebilen geostationer yayın (azimut, elevasyon) noktaları. */
+private fun buildArc(lat: Double?, lon: Double?): List<Pair<Double, Double>> {
+    if (lat == null || lon == null) return emptyList()
+    val out = ArrayList<Pair<Double, Double>>()
+    var satLon = -60.0
+    while (satLon <= 110.0) {
+        val a = SatMath.lookAngles(lat, lon, satLon)
+        if (a.isVisible) out.add(Pair(a.azimuth, a.elevation))
+        satLon += 1.5
+    }
+    return out
+}
+
 @Composable
 fun UyduBulucuApp() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val prefs = remember { Prefs(context) }
+    val feedback = remember { Feedback(context) }
+    DisposableEffect(Unit) { onDispose { feedback.release() } }
 
     // --- Durum ---
-    var satIndex by remember { mutableIntStateOf(0) }
-    var customSat by remember { mutableStateOf(false) }
-    var customLonText by remember { mutableStateOf("") }
+    var satIndex by remember {
+        mutableIntStateOf(prefs.satIndex.coerceIn(-1, Satellites.all.lastIndex))
+    }
+    var customLonText by remember { mutableStateOf(prefs.customLon) }
     var menuOpen by remember { mutableStateOf(false) }
 
-    var latText by remember { mutableStateOf("") }
-    var lonText by remember { mutableStateOf("") }
+    var latText by remember { mutableStateOf(prefs.lat) }
+    var lonText by remember { mutableStateOf(prefs.lon) }
     var altitude by remember { mutableDoubleStateOf(0.0) }
-    var locationStatus by remember { mutableStateOf("Konum henüz alınmadı") }
+    var locationStatus by remember {
+        mutableStateOf(if (prefs.lat.isEmpty()) "Konum henüz alınmadı" else "Kayıtlı konum kullanılıyor")
+    }
+    var editLocation by remember { mutableStateOf(false) }
+
+    var soundOn by remember { mutableStateOf(prefs.sound) }
+    var vibrateOn by remember { mutableStateOf(prefs.vibrate) }
 
     var pointing by remember { mutableStateOf<Pointing?>(null) }
     var accuracy by remember { mutableIntStateOf(3) }
+    var locked by remember { mutableStateOf(false) }
 
     // --- Konum ---
     fun fetchLocation() {
@@ -100,6 +123,8 @@ fun UyduBulucuApp() {
                 latText = fmt(p.lat, 5)
                 lonText = fmt(p.lon, 5)
                 altitude = p.altitude
+                prefs.lat = latText
+                prefs.lon = lonText
                 locationStatus = "GPS konumu alındı"
             } else {
                 locationStatus = "Konum alınamadı. GPS açık mı? Değerleri elle girebilirsiniz."
@@ -157,58 +182,157 @@ fun UyduBulucuApp() {
     // --- Hesaplama ---
     val lat = parseNum(latText)?.takeIf { it in -90.0..90.0 }
     val lon = parseNum(lonText)?.takeIf { it in -180.0..180.0 }
+    val hasLoc = lat != null && lon != null
     val satLon: Double? =
-        if (customSat) parseNum(customLonText)?.takeIf { it in -180.0..180.0 }
+        if (satIndex < 0) parseNum(customLonText)?.takeIf { it in -180.0..180.0 }
         else Satellites.all[satIndex].longitude
 
     val angles: LookAngles? =
         if (lat != null && lon != null && satLon != null) SatMath.lookAngles(lat, lon, satLon)
         else null
 
-    val declination =
-        if (lat != null && lon != null) DeviceOrientation.declination(lat, lon, altitude) else 0.0
+    val looks: List<LookAngles?> = remember(lat, lon) {
+        Satellites.all.map { s ->
+            if (lat != null && lon != null) SatMath.lookAngles(lat, lon, s.longitude) else null
+        }
+    }
+    val skyItems: List<SkyItem> = remember(looks) {
+        val list = ArrayList<SkyItem>()
+        looks.forEachIndexed { i, l ->
+            if (l != null && l.isVisible) {
+                list.add(SkyItem(Satellites.all[i].mapLabel, l.azimuth, l.elevation, i))
+            }
+        }
+        list
+    }
+    val arc = remember(lat, lon) { buildArc(lat, lon) }
 
-    val currentPointing = pointing
-    val trueHeading =
-        currentPointing?.let { SatMath.normalize360(it.magneticAzimuth + declination) }
+    val target: SkyItem? =
+        if (angles != null && angles.isVisible) {
+            val label = if (satIndex < 0) "Özel ${lonTag(satLon ?: 0.0)}" else Satellites.all[satIndex].mapLabel
+            SkyItem(label, angles.azimuth, angles.elevation, satIndex)
+        } else null
+
+    val declination = remember(lat, lon, altitude) {
+        if (lat != null && lon != null) DeviceOrientation.declination(lat, lon, altitude) else 0.0
+    }
+
+    val p = pointing
+    val trueHeading: Double? = p?.let { SatMath.normalize360(it.magneticAzimuth + declination) }
+
+    // Telefonun baktığı yön ile uydu arasındaki açı
+    val sep: Double? =
+        if (angles != null && angles.isVisible && p != null && trueHeading != null) {
+            SatMath.angularSeparation(trueHeading, p.elevation, angles.azimuth, angles.elevation)
+        } else null
+
+    // Kilitlenme: titreşim + ses
+    LaunchedEffect(sep) {
+        val s = sep
+        if (!locked && s != null && s <= LOCK_ON) {
+            locked = true
+            feedback.lock(soundOn, vibrateOn)
+        } else if (locked && (s == null || s >= LOCK_OFF)) {
+            locked = false
+        }
+    }
 
     // --- Arayüz ---
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .background(Brush.verticalGradient(listOf(Pal.Bg1, Pal.Bg2)))
     ) {
-        Text(
-            "Uydu Bulucu",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val rnd = Random(7)
+            repeat(80) {
+                drawCircle(
+                    Color.White.copy(alpha = 0.1f + rnd.nextFloat() * 0.4f),
+                    radius = (0.4f + rnd.nextFloat() * 1.1f).dp.toPx(),
+                    center = Offset(rnd.nextFloat() * size.width, rnd.nextFloat() * size.height),
+                )
+            }
+        }
 
-        // Uydu seçimi
-        Card {
-            Text("Uydu", style = MaterialTheme.typography.labelLarge)
-            Box {
-                OutlinedButton(
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Başlık ve ses/titreşim anahtarları
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Uydu Bulucu",
+                    modifier = Modifier.weight(1f),
+                    color = Pal.Text,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Toggle("🔊", "Ses", soundOn) {
+                    soundOn = !soundOn
+                    prefs.sound = soundOn
+                }
+                Spacer(Modifier.width(8.dp))
+                Toggle("📳", "Titreşim", vibrateOn) {
+                    vibrateOn = !vibrateOn
+                    prefs.vibrate = vibrateOn
+                }
+            }
+
+            // Uydu seçimi
+            Box(modifier = Modifier.fillMaxWidth()) {
+                val selName = if (satIndex < 0) "Özel boylam" else Satellites.all[satIndex].name
+                val selSub = if (satIndex < 0) {
+                    satLon?.let { lonTag(it) } ?: "Boylam girin"
+                } else Satellites.all[satIndex].tag
+                Button(
                     onClick = { menuOpen = true },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(60.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Pal.Accent,
+                        contentColor = Color.White,
+                    ),
                 ) {
-                    Text(
-                        if (customSat) "Özel boylam" else Satellites.all[satIndex].label,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Start,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(selName, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
+                        Text(selSub, fontSize = 12.sp, color = Color.White.copy(alpha = 0.85f))
+                    }
+                    Text("▾", fontSize = 20.sp)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     Satellites.all.forEachIndexed { i, sat ->
+                        val look = looks[i]
                         DropdownMenuItem(
-                            text = { Text(sat.label) },
+                            text = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(sat.menuLabel)
+                                    Spacer(Modifier.width(16.dp))
+                                    Text(
+                                        when {
+                                            look == null -> ""
+                                            look.isVisible -> "${fmt(look.elevation)}°"
+                                            else -> "ufuk altı"
+                                        },
+                                        color = if (look != null && !look.isVisible) Pal.Warn else Pal.TextDim,
+                                    )
+                                }
+                            },
                             onClick = {
                                 satIndex = i
-                                customSat = false
+                                prefs.satIndex = i
                                 menuOpen = false
                             },
                         )
@@ -216,163 +340,261 @@ fun UyduBulucuApp() {
                     DropdownMenuItem(
                         text = { Text("Özel boylam gir…") },
                         onClick = {
-                            customSat = true
+                            satIndex = -1
+                            prefs.satIndex = -1
                             menuOpen = false
                         },
                     )
                 }
             }
-            if (customSat) {
+            if (satIndex < 0) {
                 NumberField(
                     value = customLonText,
-                    onChange = { customLonText = it },
+                    onChange = {
+                        customLonText = it
+                        prefs.customLon = it
+                    },
                     label = "Uydu boylamı (doğu +, batı −)",
                 )
             }
-        }
 
-        // Konum
-        Card {
-            Text("Konumum", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                NumberField(
-                    value = latText,
-                    onChange = { latText = it },
-                    label = "Enlem",
-                    modifier = Modifier.weight(1f),
-                )
-                NumberField(
-                    value = lonText,
-                    onChange = { lonText = it },
-                    label = "Boylam",
-                    modifier = Modifier.weight(1f),
-                )
+            // Azimut / Elevasyon / Skew
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Pal.Card)
+                    .border(1.dp, Pal.CardBorder, RoundedCornerShape(20.dp))
+                    .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                InfoTile("🧭", "Azimut", angles?.let { "${fmt(it.azimuth)}°" } ?: "—", Modifier.weight(1f))
+                Box(Modifier.width(1.dp).height(44.dp).background(Pal.CardBorder))
+                InfoTile("📡", "Elevasyon", angles?.let { "${fmt(it.elevation)}°" } ?: "—", Modifier.weight(1f))
+                Box(Modifier.width(1.dp).height(44.dp).background(Pal.CardBorder))
+                InfoTile("🔄", "Skew", angles?.let { "${fmt(it.skew)}°" } ?: "—", Modifier.weight(1f))
             }
-            Button(onClick = { askLocation() }, modifier = Modifier.fillMaxWidth()) {
-                Text("GPS ile konumumu al")
-            }
-            Text(
-                locationStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+
+            // Yuvarlak gökyüzü haritası
+            SkyDial(
+                heading = trueHeading,
+                phoneElevation = p?.elevation,
+                items = skyItems,
+                arc = arc,
+                selectedIndex = satIndex,
+                target = target,
+                locked = locked,
+                hasLocation = hasLoc,
+                onPick = { idx ->
+                    satIndex = idx
+                    prefs.satIndex = idx
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f),
             )
-        }
 
-        // Sonuçlar
-        Card {
-            Text("Çanak ayarı", style = MaterialTheme.typography.labelLarge)
-            if (angles == null) {
-                Text(
-                    "Hesaplamak için geçerli bir konum ve uydu boylamı gerekli.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                ResultRow("Azimut (gerçek kuzey)", "${fmt(angles.azimuth)}°")
-                ResultRow(
-                    "Azimut (pusula için)",
-                    "${fmt(SatMath.normalize360(angles.azimuth - declination))}°",
-                )
-                ResultRow("Elevasyon", "${fmt(angles.elevation)}°")
-                ResultRow("LNB eğimi (skew)", "${fmt(angles.skew)}°")
-                Text(
-                    "Manyetik sapma: ${fmt(declination)}° (pusula değeri bu sapma düşülerek verilir).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (!angles.isVisible) {
-                    Text(
-                        "Bu uydu bulunduğunuz konumdan ufkun altında kalıyor, alınamaz.",
-                        color = Warn,
+            // Yönlendirme
+            Panel {
+                when {
+                    angles == null -> Text(
+                        "Hesaplamak için geçerli bir konum ve uydu boylamı gerekli.",
+                        color = Pal.TextDim,
+                    )
+                    !angles.isVisible -> Text(
+                        "Bu uydu bulunduğunuz konumdan ufkun altında kalıyor, alınamaz. " +
+                            "Haritadaki başka bir uyduya dokunarak seçebilirsiniz.",
+                        color = Pal.Warn,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    !orientation.isAvailable -> Text("Bu cihazda yön sensörü bulunamadı.", color = Pal.Warn)
+                    p == null || trueHeading == null -> Text("Sensör verisi bekleniyor…", color = Pal.TextDim)
+                    locked -> {
+                        Text(
+                            "✓ KİLİTLENDİ",
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                            color = Pal.Lock,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                        Text(
+                            "Hedefe ${fmt(sep ?: 0.0)}° kaldı. Çanağı bu konumda sabitleyin.",
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                            color = Pal.TextDim,
+                        )
+                    }
+                    else -> {
+                        val azDelta = SatMath.signedDelta(angles.azimuth, trueHeading)
+                        val elDelta = angles.elevation - p.elevation
+                        val azOk = abs(azDelta) <= LOCK_ON
+                        val elOk = abs(elDelta) <= LOCK_ON
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HintChip(
+                                text = when {
+                                    azOk -> "Azimut ✓"
+                                    azDelta > 0 -> "➡ Sağa ${fmt(abs(azDelta), 0)}°"
+                                    else -> "⬅ Sola ${fmt(abs(azDelta), 0)}°"
+                                },
+                                ok = azOk,
+                                modifier = Modifier.weight(1f),
+                            )
+                            HintChip(
+                                text = when {
+                                    elOk -> "Elevasyon ✓"
+                                    elDelta > 0 -> "⬆ Yukarı ${fmt(abs(elDelta), 0)}°"
+                                    else -> "⬇ Aşağı ${fmt(abs(elDelta), 0)}°"
+                                },
+                                ok = elOk,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Text(
+                            "Hedefe uzaklık: ${fmt(sep ?: 0.0)}°   ·   Telefon: ${fmt(trueHeading)}° / ${fmt(p.elevation)}°",
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center,
+                            color = Pal.TextDim,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
-            }
-        }
-
-        // Canlı yönlendirme
-        Card {
-            Text("Canlı yönlendirme", style = MaterialTheme.typography.labelLarge)
-            Text(
-                "Telefonun ARKA yüzünü çanağın baktığı yöne doğrultun (çanağın arkasına yaslayın " +
-                    "ya da LNB koluyla aynı doğrultuda tutun). Çanağın metal gövdesi pusulayı " +
-                    "bozar; mümkünse ölçümü çanaktan 1-2 m uzakta, aynı yöne bakarak yapın.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            if (!orientation.isAvailable) {
-                Text("Bu cihazda yön sensörü bulunamadı.", color = Warn)
-            } else if (currentPointing == null || trueHeading == null) {
-                Text("Sensör verisi bekleniyor…")
-            } else {
-                val azDelta = angles?.let { SatMath.signedDelta(it.azimuth, trueHeading) }
-                val elDelta = angles?.let { it.elevation - currentPointing.elevation }
-                val azOk = azDelta != null && abs(azDelta) <= 2.0
-                val elOk = elDelta != null && abs(elDelta) <= 1.5
-
-                CompassDial(
-                    heading = trueHeading,
-                    targetAzimuth = angles?.azimuth,
-                    aligned = azOk,
-                    modifier = Modifier
-                        .size(260.dp)
-                        .align(Alignment.CenterHorizontally),
-                )
-
-                ResultRow("Telefonun baktığı yön", "${fmt(trueHeading)}°")
-                ResultRow("Telefonun eğimi (elevasyon)", "${fmt(currentPointing.elevation)}°")
-
-                if (azDelta != null && elDelta != null) {
-                    HintLine(
-                        ok = azOk,
-                        text = when {
-                            azOk -> "Azimut doğru ✓"
-                            azDelta > 0 -> "Sağa ${fmt(abs(azDelta), 0)}° dön"
-                            else -> "Sola ${fmt(abs(azDelta), 0)}° dön"
-                        },
-                    )
-                    HintLine(
-                        ok = elOk,
-                        text = when {
-                            elOk -> "Elevasyon doğru ✓"
-                            elDelta > 0 -> "Yukarı ${fmt(abs(elDelta), 0)}° kaldır"
-                            else -> "Aşağı ${fmt(abs(elDelta), 0)}° indir"
-                        },
-                    )
-                }
-
-                if (accuracy <= 1) {
+                if (accuracy <= 1 && orientation.isAvailable) {
                     Text(
                         "Pusula kalibrasyonu zayıf. Telefonu havada 8 çizer gibi hareket ettirin " +
                             "ve metal nesnelerden uzak durun.",
-                        color = Warn,
-                        style = MaterialTheme.typography.bodySmall,
+                        color = Pal.Warn,
+                        fontSize = 12.sp,
                     )
                 }
             }
-        }
 
-        Text(
-            "Not: Uygulama sinyal gücünü ölçemez. Kaba ayarı buradan yapın, ince ayarı " +
-                "alıcı/uydu bulucu cihazın sinyal çubuğuna bakarak tamamlayın.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(24.dp))
+            // Konum
+            Panel {
+                Text("📍 Konumum", color = Pal.TextDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (lat != null && lon != null) {
+                    Text(
+                        "${fmt(lat, 5)}, ${fmt(lon, 5)}",
+                        color = Pal.Text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (editLocation || !hasLoc) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NumberField(
+                            value = latText,
+                            onChange = {
+                                latText = it
+                                prefs.lat = it
+                            },
+                            label = "Enlem",
+                            modifier = Modifier.weight(1f),
+                        )
+                        NumberField(
+                            value = lonText,
+                            onChange = {
+                                lonText = it
+                                prefs.lon = it
+                            },
+                            label = "Boylam",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { askLocation() },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Pal.Accent,
+                            contentColor = Color.White,
+                        ),
+                    ) { Text("GPS ile al") }
+                    OutlinedButton(
+                        onClick = { editLocation = !editLocation },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (editLocation) "Tamam" else "Elle gir") }
+                }
+                Text(locationStatus, color = Pal.TextDim, fontSize = 12.sp)
+            }
+
+            Text(
+                "Telefonun ARKA yüzünü çanağın baktığı yöne doğrultun; beyaz nişangahı turuncu " +
+                    "uydu noktasının üstüne getirin. Haritadaki bir uyduya dokunarak onu hedef " +
+                    "seçebilirsiniz. Çanağın metal gövdesi pusulayı bozar: ölçümü çanaktan 1-2 m " +
+                    "uzakta yapın. Uygulama sinyal gücünü ölçemez; ince ayarı alıcının sinyal " +
+                    "çubuğuna bakarak tamamlayın.",
+                color = Pal.TextDim,
+                fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(16.dp))
+        }
     }
 }
 
 @Composable
-private fun Card(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+private fun Panel(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surface)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Pal.Card)
+            .border(1.dp, Pal.CardBorder, RoundedCornerShape(20.dp))
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         content = content,
     )
+}
+
+@Composable
+private fun Toggle(icon: String, label: String, on: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (on) Pal.Accent.copy(alpha = 0.3f) else Color.Transparent)
+            .border(1.dp, if (on) Pal.Accent else Pal.CardBorder, shape)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(icon, fontSize = 14.sp)
+        Spacer(Modifier.width(4.dp))
+        Text(label, color = if (on) Pal.Text else Pal.TextDim, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun InfoTile(icon: String, label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(icon, fontSize = 22.sp)
+        Text(label, color = Pal.TextDim, fontSize = 12.sp)
+        Text(value, color = Pal.Text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun HintChip(text: String, ok: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (ok) Pal.Lock.copy(alpha = 0.18f) else Pal.Accent.copy(alpha = 0.2f))
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = if (ok) Pal.Lock else Pal.Text,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+        )
+    }
 }
 
 @Composable
@@ -388,118 +610,6 @@ private fun NumberField(
         label = { Text(label) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
-        keyboardActions = KeyboardActions.Default,
         modifier = modifier.fillMaxWidth(),
-    )
-}
-
-@Composable
-private fun ResultRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-    }
-}
-
-@Composable
-private fun HintLine(ok: Boolean, text: String) {
-    Text(
-        text,
-        color = if (ok) Good else Target,
-        fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
-        modifier = Modifier.fillMaxWidth(),
-        textAlign = TextAlign.Center,
-    )
-}
-
-/**
- * Pusula kadranı. Kadran, telefonun baktığı yöne göre döner: ekranın üstü her zaman telefonun
- * baktığı yöndür. Turuncu nokta uydunun azimutudur; üstteki işaretle çakışınca hedeftesiniz.
- */
-@Composable
-private fun CompassDial(
-    heading: Double,
-    targetAzimuth: Double?,
-    aligned: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val textMeasurer = rememberTextMeasurer()
-    val ringColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val labelStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp,
-        fontWeight = FontWeight.Bold)
-
-    Canvas(modifier = modifier) {
-        val c = Offset(size.width / 2f, size.height / 2f)
-        val r = min(size.width, size.height) / 2f - 8.dp.toPx()
-
-        // Dönen kadran
-        rotate(degrees = (-heading).toFloat(), pivot = c) {
-            drawCircle(
-                color = if (aligned) Good else ringColor,
-                radius = r,
-                center = c,
-                style = Stroke(width = 3.dp.toPx()),
-            )
-            for (deg in 0 until 360 step 10) {
-                val major = deg % 90 == 0
-                val len = if (major) 16.dp.toPx() else if (deg % 30 == 0) 11.dp.toPx() else 6.dp.toPx()
-                drawLine(
-                    color = ringColor,
-                    start = pointOnCircle(c, r, deg.toDouble()),
-                    end = pointOnCircle(c, r - len, deg.toDouble()),
-                    strokeWidth = if (major) 3.dp.toPx() else 1.5.dp.toPx(),
-                )
-            }
-            // Kuzey işareti
-            drawCircle(Color(0xFFE53935), radius = 6.dp.toPx(), center = pointOnCircle(c, r - 28.dp.toPx(), 0.0))
-
-            // Yön harfleri (kadranla birlikte dönerler)
-            val letters = listOf("K" to 0.0, "D" to 90.0, "G" to 180.0, "B" to 270.0)
-            for ((letter, deg) in letters) {
-                val layout = textMeasurer.measure(letter, labelStyle)
-                val p = pointOnCircle(c, r - 46.dp.toPx(), deg)
-                // Harfi ters döndürerek okunur tut
-                rotate(degrees = heading.toFloat(), pivot = p) {
-                    drawText(
-                        textLayoutResult = layout,
-                        topLeft = Offset(p.x - layout.size.width / 2f, p.y - layout.size.height / 2f),
-                    )
-                }
-            }
-
-            // Hedef uydu
-            if (targetAzimuth != null) {
-                drawLine(
-                    color = Target,
-                    start = c,
-                    end = pointOnCircle(c, r - 10.dp.toPx(), targetAzimuth),
-                    strokeWidth = 2.dp.toPx(),
-                )
-                drawCircle(Target, radius = 11.dp.toPx(), center = pointOnCircle(c, r - 10.dp.toPx(), targetAzimuth))
-            }
-        }
-
-        // Sabit işaretçi (telefonun baktığı yön)
-        val tri = Path().apply {
-            moveTo(c.x, c.y - r - 4.dp.toPx())
-            lineTo(c.x - 9.dp.toPx(), c.y - r + 14.dp.toPx())
-            lineTo(c.x + 9.dp.toPx(), c.y - r + 14.dp.toPx())
-            close()
-        }
-        drawPath(tri, color = if (aligned) Good else Color.White)
-        drawCircle(Color.White, radius = 3.dp.toPx(), center = c)
-    }
-}
-
-private fun DrawScope.pointOnCircle(center: Offset, radius: Float, azimuthDeg: Double): Offset {
-    val a = Math.toRadians(azimuthDeg)
-    return Offset(
-        center.x + radius * sin(a).toFloat(),
-        center.y - radius * cos(a).toFloat(),
     )
 }

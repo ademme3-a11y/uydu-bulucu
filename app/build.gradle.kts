@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+
 android {
     namespace = "com.uydubulucu.app"
     compileSdk = 34
@@ -12,12 +14,30 @@ android {
         applicationId = "com.uydubulucu.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 100 + runNumber
+        versionName = "0.2.$runNumber"
+    }
+
+    // Her derlemede aynı imza kullanılır; böylece yeni APK eskisinin üstüne kurulabilir.
+    // Anahtar dosyası depoda tutulmaz; dosya varsa kullanılır, yoksa varsayılan debug imzası.
+    val sharedKeystore = file("uydubulucu.jks")
+    if (sharedKeystore.exists()) {
+        signingConfigs {
+            create("shared") {
+                storeFile = sharedKeystore
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "uydubulucu"
+                keyAlias = "uydubulucu"
+                keyPassword = System.getenv("KEYSTORE_PASSWORD") ?: "uydubulucu"
+            }
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfigs.findByName("shared")?.let { signingConfig = it }
+        }
         release {
+            signingConfigs.findByName("shared")?.let { signingConfig = it }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -53,6 +73,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.animation:animation-core")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
